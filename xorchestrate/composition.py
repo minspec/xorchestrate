@@ -22,14 +22,16 @@ from .worktrees import bound_worktree, session_worktree
 BUILTINS = {
     "telemetry": {"local": "xorchestrate.adapters.telemetry:LocalTelemetry"},
     # Components selected inside the local telemetry adapter's options.
-    "telemetry_corpus": {"sqlite": "xorchestrate.adapters.telemetry_collector.sqlite:corpus"},
+    "telemetry_corpus": {"postgres": "xorchestrate.adapters.telemetry_collector.postgres:corpus",
+                         "sqlite": "xorchestrate.adapters.telemetry_collector.sqlite:corpus"},
     "telemetry_artifacts": {"filesystem": "xorchestrate.adapters.telemetry_collector.artifacts:filesystem"},
     "telemetry_operational_sink": {
         "local": "xorchestrate.adapters.telemetry_export:local_operational_sink",
         "otlp": "xorchestrate.adapters.telemetry_export:otlp_operational_sink",
     },
     "state_engine": {"declared": "xorchestrate.adapters.state:ConfiguredStateEngine"},
-    "store": {"memory": "xorchestrate.adapters.storage:MemoryStore", "sqlite": "xorchestrate.adapters.storage:SQLiteStore"},
+    "store": {"postgres": "xorchestrate.adapters.postgres:PostgresStore",
+              "memory": "xorchestrate.adapters.storage:MemoryStore", "sqlite": "xorchestrate.adapters.storage:SQLiteStore"},
     "providers": {"mcp": "xorchestrate.adapters.capabilities:StdioMCPProvider", "cli": "xorchestrate.adapters.capabilities:CLIProvider",
         "pr": "xorchestrate.adapters.pr:PullRequestProvider",
         "telemetry": "xorchestrate.adapters.telemetry_provider:TelemetryProvider"},

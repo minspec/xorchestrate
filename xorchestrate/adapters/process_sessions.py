@@ -101,7 +101,12 @@ class ProcessSessions(OwnedSessionDriver):
             live.preidentity.append({"method": method, "params": params})
             return
         self._verify_identity(live, params)
-        self._observation(live, "native_notification", method=method, payload=params)
+        reply = {} if self._retain_for_poll else self._reply_fields(method, params)
+        self._observation(live, "native_notification", method=method, payload=params, **reply)
+
+    def _reply_fields(self, method: str, params: JSON) -> JSON:
+        """Only the specific protocol can distinguish agent replies from other notifications."""
+        return {}
 
     def _callback_context(self, live: LiveSession, action: str, call_id: str | None) -> JSON:
         return {**json_object(live.context, "Context"), "native_id": live.native_id,
@@ -140,6 +145,7 @@ class ProcessSessions(OwnedSessionDriver):
             live = LiveSession(context=context, activity_model=ActivityState(self._state_engine),
                                 calls=NativeCallLedger(self._state_engine, self.max_native_calls))
             live.process = JsonLineProcess(self.options, lambda method, params: self._request(live, method, params), jsonrpc=self.jsonrpc,
+                                           retain_notifications=self._retain_for_poll,
                                            notification_handler=lambda method, params: self._notification(live, method, params),
                                            telemetry_observer=self._telemetry_observer, telemetry_context=capture_origin({**context, "incarnation": live.incarnation}),
                                            application_callback_methods=self.application_callback_methods if self._application_callback is not None else ())

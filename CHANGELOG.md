@@ -7,6 +7,14 @@ for when entries are written and [releases](docs/releases.md) for the procedure.
 
 ## Unreleased
 
+### Added
+
+- [Managed worker](docs/managed-worker.md) for one externally configured
+  orchestration per container, with HTTP work and conversation commands, private
+  Mercure updates and PostgreSQL storage for state and telemetry. Install the
+  optional `communications` extra for this entry point. No existing setup migration
+  is required.
+
 ### Changed
 
 - Runtime adapter requests share monotonic allowances across connection, writer

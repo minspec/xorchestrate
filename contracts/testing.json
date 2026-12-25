@@ -5,6 +5,12 @@
     "tests/hexagonal"
   ],
   "families": {
+    "communications": {
+      "guarantee": "Setup binds the agent graph and initial instructions. Authorized HTTP commands reach the specified session. Committed events can be replayed after failed private publication and restart.",
+      "modules": {
+        "tests/hexagonal/test_communications.py": "adapter"
+      }
+    },
     "orchestration": {
       "guarantee": "Work, actors and configured policies preserve owner intent, validation and application composition through injected ports; effect failures retain safe public diagnostics and known outcomes without repeating effects.",
       "modules": {

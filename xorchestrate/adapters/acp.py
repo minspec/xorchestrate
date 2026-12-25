@@ -40,6 +40,12 @@ class ACPSessionDriver(NativeSessions):
         if "sessionId" in self.session:
             raise OrchestrationError("Native session IDs belong to the active session.", "invalid_configuration")
 
+    def _reply_fields(self, method: str, params: JSON) -> JSON:
+        match method, params.get("update"):
+            case "session/update", {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": str(text)}}:
+                return {"agent_text": text}
+        return {}
+
     def _launch(self, specification: JSON, resume: str | None) -> JSON:
         specification, requested = self._prepare_start(specification, ("sessionId",))
 
@@ -114,6 +120,8 @@ class ACPSessionDriver(NativeSessions):
                 self._prompt_finished(live, prompt_id, kind == "native_completion")
                 event = self._observation(live, kind, prompt_id=prompt_id, activity=live.activity, **fields)
                 self._observation(live, "activity", state=live.activity, prompt_id=prompt_id)
+                if not self._retain_for_poll:
+                    return
                 if len(live.events) >= self.options.get("max_pending_messages", 1024):
                     live.process.close()
                     return

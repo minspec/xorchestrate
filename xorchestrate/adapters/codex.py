@@ -203,6 +203,11 @@ class CodexSessionDriver(NativeSessions):
                              "precedence": "trusted_configuration"}
         return self._start(specification, handshake)
 
+    def _reply_fields(self, method: str, params: JSON) -> JSON:
+        if method == "item/agentMessage/delta" and isinstance(params.get("delta"), str):
+            return {"agent_text": params["delta"]}
+        return {}
+
     def _notification(self, live: LiveSession, method: str, params: JSON) -> None:
         super()._notification(live, method, params)
         turn = params.get("turn", {})

@@ -9,6 +9,13 @@ project stack, model vendor, or evaluator. Project knowledge and explicitly
 chosen standards arrive through configured MCP or CLI tools. Observed tool output
 and model recommendations do not become policy on their own.
 
+## Managed containers
+
+For one Xorchestrate session per container, run `xo worker --setup /run/xo/setup.json`.
+The provisioner supplies the team, relationships, context, instructions, drivers
+and endpoints at startup. See [managed worker](docs/managed-worker.md) for an
+example, the HTTP API, private Mercure updates and PostgreSQL retention.
+
 ## Testing framework
 
 Use Python 3.12 for validation; the telemetry tests also need a Python whose SQLite

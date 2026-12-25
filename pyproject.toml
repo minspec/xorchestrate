@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = ["jsonschema>=4.22,<5", "xcontracts>=0.1,<0.2"]
 
 [project.optional-dependencies]
+communications = ["waitress>=3.0.2,<4", "psycopg>=3.2,<4"]
 test = ["pytest>=8,<10"]
 
 [dependency-groups]

@@ -133,11 +133,12 @@ class ClaudeSessionDriver(ApplicationToolDriver):
         event = {"kind": kind, "at": datetime.now(timezone.utc).isoformat(), "source": source,
                  "native_id": live.native_id, "incarnation": live.incarnation, **deepcopy(fields)}
         self._capture(live, "native." + kind, event)
-        with live.lock:
-            if len(live.events) >= self.max_events:
-                live.failure = OrchestrationError("Claude observation bound reached; evidence may not be dropped.", "observation_overflow")
-                raise live.failure
-            live.events.append(event)
+        if self._retain_for_poll:
+            with live.lock:
+                if len(live.events) >= self.max_events:
+                    live.failure = OrchestrationError("Claude observation bound reached; evidence may not be dropped.", "observation_overflow")
+                    raise live.failure
+                live.events.append(event)
         if self._observer:
             self._observer(deepcopy(live.context), deepcopy(event))
         return event

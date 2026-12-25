@@ -54,6 +54,7 @@
         "xorchestrate.actions",
         "xorchestrate.activity",
         "xorchestrate.application",
+        "xorchestrate.communications",
         "xorchestrate.delivery",
         "xorchestrate.effects",
         "xorchestrate.exchange",
@@ -219,6 +220,7 @@
       ],
       "allowed_external": [
         "stdlib:*",
+        "psycopg",
         "jsonschema",
         "referencing",
         "xcontracts.ports",
@@ -307,6 +309,7 @@
         "xorchestrate.__main__",
         "xorchestrate.bridge",
         "xorchestrate.cli",
+        "xorchestrate.external",
         "xorchestrate.installation",
         "xorchestrate.mcp",
         "xorchestrate.server"
@@ -325,6 +328,7 @@
       ],
       "allowed_external": [
         "stdlib:*",
+        "waitress.server",
         "jsonschema",
         "referencing",
         "xcontracts.ports",
@@ -1323,6 +1327,8 @@
       ],
       "allowed_external": [
         "stdlib:*",
+        "waitress.server",
+        "psycopg",
         "pytest",
         "jsonschema",
         "referencing",
@@ -1384,6 +1390,8 @@
       ],
       "allowed_external": [
         "stdlib:*",
+        "waitress.server",
+        "psycopg",
         "pytest",
         "jsonschema",
         "referencing",

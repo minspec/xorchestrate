@@ -48,6 +48,7 @@ class OwnedSessionDriver(TelemetrySource):
         self._starting = 0
         self._closed = False
         self._observer = None
+        self._retain_for_poll = True
         self._application_tools: dict[str, Capability] = {}
         self._application_callback = None
         self._application_replay = None
@@ -68,6 +69,13 @@ class OwnedSessionDriver(TelemetrySource):
             raise OrchestrationError("Session observer must be callable.", "invalid_configuration")
         with self._before_start("observers"):
             self._observer = observer
+
+    def use_observer_only(self):
+        """A managed worker consumes the durable observer stream instead of polling."""
+        with self._before_start("event delivery"):
+            if self._observer is None:
+                raise OrchestrationError("A session observer is required.", "invalid_configuration")
+            self._retain_for_poll = False
 
     def bind_state_engine(self, engine) -> None:
         """Select transition behavior before any native resource is created."""
