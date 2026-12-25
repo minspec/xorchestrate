@@ -22,6 +22,8 @@ def _route(path, method):
     match path.split("/"):
         case ["", "v1", "status"]:
             return "GET", "worker_status", {}
+        case ["", "v1", "diagnostics"]:
+            return "GET", "diagnostics", {}
         case ["", "v1", "organization"]:
             return "GET", "organization", {}
         case ["", "v1", "termination"]:

@@ -54,7 +54,7 @@ __all__ = [
     "PullRequestHost", "PullRequestWorkspace", "ReceiptPolicy", "RepositoryHosting", "ResumableSessionDriver", "RoutingPolicy", "SessionDriver",
     "SessionSelection", "StateStore", "TelemetrySink", "Transaction", "VersionControl", "WorktreeLocation",
     "AttachInstruction", "HostedTerminal", "InventoryItem", "TerminalClosure", "TerminalCommand", "TerminalHost",
-    "InterruptedSession", "RecoveryPolicy", "CommandPort", "EventPublisher",
+    "InterruptedSession", "RecoveryPolicy", "CommandPort", "EventPublisher", "WorkerDiagnostics",
 ]
 
 
@@ -62,6 +62,12 @@ class CommandPort(Protocol):
     """Run a validated action as the principal authenticated by the inbound adapter."""
 
     def call(self, action: str, arguments: JSON, actor: str) -> JSON: ...
+
+
+class WorkerDiagnostics(Protocol):
+    """Read a scoped snapshot of available worker resources without recording activity."""
+
+    def sample(self) -> JSON: ...
 
 
 class EventPublisher(Protocol):

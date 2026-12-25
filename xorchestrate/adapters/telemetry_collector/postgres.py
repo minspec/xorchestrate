@@ -129,6 +129,12 @@ class _Repository:
         return [dict(item, sequence=seq, digest=digest, captured_at=at, context_json=canonical(item["context"]),
                      unresolved_links=links or []) for item, seq, digest, at, links in rows]
 
+    def publication_backlog(self, project_id, after):
+        # Rolled-back identity allocations can leave gaps. Count actual rows.
+        return self.db.execute("""SELECT count(*),
+            (SELECT captured_at FROM xo_observations WHERE project_id=%s AND sequence>%s ORDER BY sequence LIMIT 1)
+            FROM xo_observations WHERE project_id=%s AND sequence>%s""", (project_id, after) * 2).fetchone()
+
     def status(self):
         count, last, at, cursors = self.db.execute("""SELECT count(*),max(sequence),
             (SELECT captured_at FROM xo_observations ORDER BY sequence DESC LIMIT 1),

@@ -6,9 +6,10 @@ from datetime import UTC, datetime
 from .capability_execution import observation_scope
 from .communications import CURRENT_REQUEST, CommandRequest, ManagedCommands
 from .model import Conflict, OrchestrationError, record_view
+from .ports import WorkerDiagnostics
 from .worker_status import organization, status
 
-_CONTROL = {"worker_status", "organization", "terminate", "termination"}
+_CONTROL = {"worker_status", "diagnostics", "organization", "terminate", "termination"}
 _READS = {"get_work", "events", "telemetry_events", "inbox"}
 
 
@@ -22,12 +23,29 @@ def _budget(value):
         raise OrchestrationError("Supply an absolute deadline with a time zone.", "invalid_arguments") from None
 
 
+def _backlog(position):
+    if position is None:
+        return None
+    pending, oldest = position
+    if pending is not None and pending < 0:
+        return None
+    age = None
+    if oldest:
+        try:
+            age = max(0.0, (datetime.now(UTC) - datetime.fromisoformat(oldest)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            pass  # Missing or unzoned timestamps do not invalidate the count.
+    return {"pending": pending, "oldest_age_seconds": age}
+
+
 class Worker:
     """Keep the controller and read ports alive even after all execution resources close."""
 
-    def __init__(self, runtime, setup, outbox):
+    def __init__(self, runtime, setup, outbox, diagnostics: WorkerDiagnostics):
+        self.diagnostics = diagnostics
         self.runtime, self.setup, self.outbox = runtime, setup, outbox
         self.app = runtime.application
+        self._started = time.monotonic()
         self.commands = ManagedCommands(self.app, setup)
         self._gate = threading.Condition()
         self._active = 0
@@ -54,10 +72,15 @@ class Worker:
             self.app.authorize_command(action, arguments, actor)
             if action == "worker_status":
                 phase = self.receipt["state"] if self.receipt else "running"
-                result = status(self.app, self.setup, phase, self.outbox.publication)
+                result = status(self.app, self.setup, phase, self.outbox, _backlog)
+                result.update(uptime_seconds=time.monotonic() - self._started,
+                              last_command_at=self.commands.last_command_at)
                 if self.previous and not self.receipt:
                     result["previous_exit"] = "unconfirmed"
                 return result
+            if action == "diagnostics":
+                return {**self.diagnostics.sample(), "orchestration_id": self.setup["orchestration_id"],
+                        "sampled_at": self.app.clock()}
             if action == "organization":
                 return organization(self.app, self.setup)
             if action == "terminate":
@@ -120,6 +143,7 @@ class Worker:
                 tx.emit({"type": "orchestration.draining", "actor": actor, "at": self.app.clock(),
                          "request_id": request.request_id})
             self.receipt = accepted
+            self.commands.mark_activity()
             self._thread = threading.Thread(target=self._drain, args=(request, end), name="drain", daemon=True)
             self._thread.start()
             return accepted

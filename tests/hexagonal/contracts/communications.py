@@ -42,6 +42,8 @@ def assert_sealed_worker(get, receipt):
     assert status == 200 and current == receipt
     status, worker = get("/v1/status")
     assert status == 200 and worker["state"] == "terminated" and not worker["accepting_work"]
+    status, sample = get("/v1/diagnostics")
+    assert status == 200 and sample["orchestration_id"] == receipt["orchestration_id"]
     status, events = get("/v1/events?limit=1000")
     assert status == 200
     status, observations = get("/v1/telemetry?limit=1000")

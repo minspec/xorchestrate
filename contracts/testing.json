@@ -6,7 +6,7 @@
   ],
   "families": {
     "communications": {
-      "guarantee": "Setup binds the agent graph across replacement. Authenticated commands target individual sessions, replay keyed receipts and correlate committed events. Independent publication and termination retain durable positions across hub outages and restart.",
+      "guarantee": "Setup binds the agent graph across replacement. Authenticated commands target individual sessions, replay keyed receipts and correlate committed events. Independent publication and termination retain durable positions across hub outages and restart. Read-only diagnostics separate worker activity and publication backlog from process, cgroup and system measurements.",
       "modules": {
         "tests/hexagonal/test_communications.py": "adapter"
       }

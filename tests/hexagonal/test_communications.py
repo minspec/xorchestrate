@@ -238,9 +238,15 @@ def test_postgres_store_contracts_and_worker_telemetry_survive_replacement(tmp_p
             status, created = request(api, "POST", "/v1/work", {"goal": "Preserve evidence"})
             assert status == 200
             work_id = created["work"]["id"]
+            backlog = request(api, "GET", "/v1/status")[1]["publication_backlog"]
+            assert all(stream["pending"] > 0 for stream in backlog.values())
         (tmp_path / "replacement").mkdir()
         monkeypatch.chdir(tmp_path / "replacement")
         with worker_runtime(config) as (api, _):
+            info = request(api, "GET", "/v1/status")[1]
+            assert info["last_command_at"] is None
+            for stream, original in backlog.items():
+                assert info["publication_backlog"][stream]["pending"] == original["pending"]
             status, page = request(api, "GET", "/v1/telemetry")
             assert status == 200
             assert any(e["event_type"] == "application.completed" and e["context"].get("work_id") == work_id
@@ -342,6 +348,97 @@ def test_worker_status_distinguishes_configured_active_and_actual_organization(w
         outbox.app.guardrail = RuleGuardrail({"rules": [{"where": {"work_id": work}, "effect": "deny"}]})
         assert get("/v1/status")[1]["active_agents"] == []
         assert get("/v1/organization")[1]["sessions"] == []
+
+
+def test_worker_diagnostics_are_authorized_read_only_and_scoped(worker_config):
+    with worker_runtime(worker_config) as (api, outbox):
+        get = partial(request, api, "GET")
+        streams = ("/v1/events", "/v1/telemetry")
+        before = [get(path) for path in streams]
+        assert all(code == 200 for code, _ in before)
+        assert get("/v1/diagnostics", token=None)[0] == 401
+        status, sample = get("/v1/diagnostics")
+        assert status == 200 and sample["orchestration_id"] == "review"
+        assert datetime.fromisoformat(sample["sampled_at"]).tzinfo is not None
+        for scope in ("process", "system", "network", "filesystems", "cgroup"):
+            assert isinstance(sample[scope], dict)
+        for secret in (TOKEN, PUBLISHER, "Reader only", worker_config["runtime"]["store"]["options"]["path"]):
+            assert secret not in str(sample)
+        assert get("/v1/diagnostics?path=/proc/self/environ")[0] == 400
+        info = get("/v1/status")[1]
+        assert info["last_command_at"] is None and "diagnostics" in info["operations"]
+        assert [get(path) for path in streams] == before
+        outbox.app.guardrail = RuleGuardrail({"rules": [{"actions": ["diagnostics"], "effect": "deny"}]})
+        assert get("/v1/diagnostics")[0] == 403
+
+
+def test_linux_diagnostics_separate_process_namespace_and_container(tmp_path):
+    from xorchestrate.adapters.diagnostics import LinuxDiagnostics
+
+    proc, group = tmp_path / "proc", tmp_path / "cgroup"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self/cgroup").write_text("0::/\n")
+    (proc / "self/status").write_text("Name:\tprivate-name\nVmRSS:\t12 kB\nThreads:\t3\n")
+    (proc / "meminfo").write_text("MemTotal: 4096 kB\nMemAvailable: unknown\n")
+    (proc / "pressure").mkdir()
+    (proc / "pressure/cpu").write_text("some avg10=3.50 avg60=nan total=65\n")
+    (proc / "net").mkdir()
+    (proc / "net/dev").write_text("Inter-| Receive | Transmit\n face |bytes |bytes\n"
+                                  "private-if: 7 1 0 0 0 0 0 0 12 2 0 0 0 0 0 0\n")
+    reader = LinuxDiagnostics(proc=proc, cgroup=group)
+    sample = reader.sample()
+    assert sample["cgroup"] == {} and "private-" not in str(sample)
+    assert sample["process"]["rss_bytes"] == 12 * 1024 and sample["process"]["threads"] == 3
+    assert sample["system"]["memory_total_bytes"] == 4096 * 1024
+    assert "memory_available_bytes" not in sample["system"]
+    assert sample["system"]["pressure"]["cpu"]["some"] == {"avg10_percent": 3.5, "total_us": 65}
+    assert sample["network"]["rx_bytes"] == 7 and sample["network"]["tx_bytes"] == 12
+    group.mkdir()
+    for key, value in {
+        "cgroup.controllers": "cpu memory pids io", "memory.current": "98765", "memory.max": "max",
+        "memory.events": "oom 5\noom_kill 2", "cpu.max": "150000 100000", "cpu.stat": "throttled_usec 86",
+        "pids.current": "20", "pids.max": "32", "io.stat": "8:0 rbytes=7 wbytes=4\n8:1 wbytes=3 rbytes=2",
+    }.items():
+        (group / key).write_text(value + "\n")
+    metrics = reader.sample()["cgroup"]
+    assert metrics["version"] == 2 and metrics["memory_max_bytes"] is None
+    assert metrics["memory_current_bytes"] == 98765 and metrics["oom_kill"] == 2
+    assert metrics["cpu_quota_cores"] == 1.5 and metrics["cpu_throttled_usec"] == 86
+    assert (metrics["pids_current"], metrics["pids_max"]) == (20, 32)
+    assert (metrics["io_read_bytes"], metrics["io_write_bytes"]) == (9, 7)
+    (proc / "self/cgroup").write_text("0::/worker\n")
+    assert reader.sample()["cgroup"] == {}  # Never fall back to the parent's limits.
+    (group / "worker").mkdir()
+    (group / "worker/memory.max").write_text("2097152")
+    (group / "worker/cpu.max").write_text("max 100000")
+    (group / "worker/cpu.pressure").write_text("some avg10=4.00 total=100")
+    child = reader.sample()["cgroup"]
+    assert child["memory_max_bytes"] == 2097152 and child["cpu_quota_cores"] is None
+    assert child["pressure"]["cpu"]["some"]["total_us"] == 100
+
+
+def test_worker_status_tracks_activity_and_pending_publication(worker_config):
+    with hub() as (url, _):
+        worker_config["mercure"]["hub"] = url
+        with worker_runtime(worker_config) as (api, outbox):
+            status = partial(request, api, "GET", "/v1/status")
+            create = partial(request, api, "POST", "/v1/work", {"goal": "Review", "request_id": "create"})
+            initial = status()[1]
+            assert initial["uptime_seconds"] >= 0 and initial["last_command_at"] is None
+            receipt = create()
+            assert receipt[0] == 200
+            info = status()[1]
+            assert datetime.fromisoformat(info["last_command_at"]).tzinfo is not None
+            assert create() == receipt and status()[1]["last_command_at"] == info["last_command_at"]
+            backlog = info["publication_backlog"]
+            for stream in ("events", "telemetry"):
+                assert backlog[stream]["pending"] > 0 and backlog[stream]["oldest_age_seconds"] >= 0
+            assert outbox.flush() == backlog["events"]["pending"]
+            remaining = status()[1]["publication_backlog"]
+            assert remaining["events"] == {"pending": 0, "oldest_age_seconds": None}
+            assert remaining["telemetry"]["pending"] == backlog["telemetry"]["pending"]
+            outbox.flush(telemetry=True)
+            assert status()[1]["publication_backlog"]["telemetry"] == remaining["events"]
 
 
 def test_worker_mutations_replay_receipts_and_correlate_both_feeds(worker_config):

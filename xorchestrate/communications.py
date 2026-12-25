@@ -80,6 +80,7 @@ class CommandRequest:
 
     def __init__(self, actor, action, arguments):
         self.actor, self.action = actor, action
+        self.saved = False
         self.arguments = dict(arguments)
         identifier = self.arguments.pop("request_id", None)
         if "request_id" in arguments and (not isinstance(identifier, str) or not identifier.strip()):
@@ -122,6 +123,7 @@ class CommandRequest:
         receipt = {**result, "request_id": self.request_id}
         tx.put("command", self.key, {"fingerprint": self.fingerprint, "receipt": receipt},
                record.version if record else None)
+        self.saved = True
         return receipt
 
 
@@ -137,6 +139,10 @@ class ManagedCommands:
         validate_team(config)
         self.app, self.config = app, config
         self.agents = {a["actor_id"]: a for a in config["agents"]}
+        self.last_command_at = None
+
+    def mark_activity(self):
+        self.last_command_at = self.app.clock()
 
     def provision(self):
         actor = self.config["actor"]
@@ -196,7 +202,11 @@ class ManagedCommands:
             if not isinstance(message, dict) or set(message) != {"text"} or not isinstance(message["text"], str):
                 raise OrchestrationError("Expected a text message.", "invalid_arguments")
         if not request.request_id:
-            return None if replay_only else self._execute(action, arguments, actor)
+            if replay_only:
+                return None
+            result = self._execute(action, arguments, actor)
+            self.mark_activity()
+            return result
         validate(arguments, ACTIONS[action].input_schema)
         with self.app.store.transaction() as tx:
             receipt = request.lookup(tx)
@@ -219,7 +229,10 @@ class ManagedCommands:
             CURRENT_REQUEST.reset(token)
         if action in _SESSIONS:
             with self.app.store.transaction() as tx:
-                return request.save(tx, result)
+                result = request.save(tx, result)
+        # Concurrent retries may both miss the initial lookup. Only the writer counts.
+        if request.saved:
+            self.mark_activity()
         return {**result, "request_id": request.request_id}
 
     def _execute(self, action, arguments, actor):
@@ -253,12 +266,27 @@ class Outbox:
         self.stream = canonical_digest([stream, actor])
         self.publication = "unknown"
 
+    def _cursor(self, tx, source):
+        key = self.stream + ":" + source
+        cursor = tx.get("publication_cursor", key)
+        return key, cursor, cursor.data["after"] if cursor else 0
+
+    def positions(self):
+        """Read both durable cursors and the application log in one snapshot."""
+        with self.app.store.transaction() as tx:
+            _, _, after = self._cursor(tx, "events")
+            _, _, telemetry_after = self._cursor(tx, "telemetry_events")
+            latest = getattr(tx, "event_position", None)
+            if latest is None:
+                return None, telemetry_after
+            pending = latest() - after
+            first = tx.events(after=after, limit=1) if pending > 0 else []
+            return (pending, first[0].get("at") if first else None), telemetry_after
+
     def flush(self, limit=100, *, telemetry=False):
         source = "telemetry_events" if telemetry else "events"
-        key = self.stream + ":" + source
         with self.app.store.transaction() as tx:
-            cursor = tx.get("publication_cursor", key)
-        after = cursor.data["after"] if cursor else 0
+            key, cursor, after = self._cursor(tx, source)
         # Reading the outbox must not produce new observations of the read itself.
         with observation_scope({"observation": "none"}):
             page = self.app.call(source, {"after": after, "limit": limit}, self.actor)

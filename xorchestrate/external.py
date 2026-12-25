@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from .adapters.diagnostics import LinuxDiagnostics
 from .adapters.http_api import HttpApi
 from .adapters.mercure import MercurePublisher
 from .communications import Outbox, validate_team
@@ -24,7 +25,7 @@ def _check(condition, message):
 
 
 @contextmanager
-def worker_runtime(setup):
+def worker_runtime(setup, *, diagnostics=None):
     """Compose from a trusted deployment document, before opening the HTTP listener."""
     allowed = {"setup_version", "orchestration_id", "runtime", "actor", "agents", "lead", "relationships", "context",
                "instructions", "http", "mercure"}
@@ -69,7 +70,7 @@ def worker_runtime(setup):
             claim()
         bind_setup(app.store, setup)
         outbox = Outbox(app, publisher, stream=identity, actor=setup["actor"])
-        commands = Worker(runtime, setup, outbox)
+        commands = Worker(runtime, setup, outbox, diagnostics if diagnostics is not None else LinuxDiagnostics())
         try:
             api = HttpApi(commands, actor=setup["actor"], token=token)
         except ValueError as exc:
