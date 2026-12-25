@@ -475,6 +475,17 @@ class LocalTelemetry:
         finally:
             repository.close()
 
+    def publication_backlog(self, after):
+        """Probe the active project without hydrating observations or counting prior history."""
+        if self._closed:
+            raise OrchestrationError("Telemetry is closed.", "telemetry_unavailable")
+        repository = self.corpus.inspect()
+        try:
+            backlog = getattr(repository, "publication_backlog", None)
+            return backlog(self.project_id, after) if backlog else None
+        finally:
+            repository.close()
+
     def status(self):
         repository = self.corpus.inspect()
         try:

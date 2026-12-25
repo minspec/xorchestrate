@@ -84,6 +84,10 @@ class _PostgresTransaction(_Transaction):
             "INSERT INTO xo_events (seq, data) SELECT COALESCE(MAX(seq), 0)+1, %s FROM xo_events RETURNING seq",
             (_encode(event),)).fetchone()[0]
 
+    def event_position(self) -> int:
+        self._check()
+        return self._execute("SELECT COALESCE(MAX(seq), 0) FROM xo_events", ()).fetchone()[0]
+
     def events(self, after: int = 0, limit: int = 100) -> list[JSON]:
         self._check()
         _page(after, limit)

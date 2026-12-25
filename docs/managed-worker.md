@@ -95,6 +95,48 @@ Authenticate every request with `Authorization: Bearer <controller token>`.
   assignments and conversations. Compare this with the desired organization
   held by Xorgate. A conversation is active only when the running worker owns it.
 
+## Monitor the worker
+
+Use `GET /v1/status` for routine checks. `uptime_seconds` and `last_command_at`
+start over on replacement. The timestamp stays null until a new mutation
+succeeds. Reads, failed commands and receipt replays leave it alone. A quiet
+controller can still have busy agents.
+
+`publication_backlog.events` and `publication_backlog.telemetry` each give
+`pending` and `oldest_age_seconds`. These count committed records beyond each
+durable publisher cursor, including observations filtering may later skip.
+An empty queue has count zero and null age. An unavailable count gives a null
+stream. An unavailable timestamp gives a null age. Counting unprocessed telemetry
+takes more work during a prolonged hub outage.
+
+Use `GET /v1/diagnostics` for a fresh resource sample. It accepts the same
+controller bearer token and has its own `diagnostics` guardrail action. It takes
+no parameters. Each response includes `orchestration_id`, `sampled_at` in UTC
+and the following objects.
+
+| Object | Measurements and scope |
+| --- | --- |
+| `cgroup` | Worker’s Linux cgroup v2 and descendants. CPU time, quota and throttling, memory and swap, OOM kills, task limits, aggregate block I/O, CPU, memory and I/O pressure. |
+| `process` | Worker CPU time, affinity, resident and virtual memory, faults, context switches, threads, file descriptors and I/O. Linux I/O counters can include children the worker has waited for. |
+| `filesystems` | Bytes and inodes for `workspace` (worker working directory) and `tmp`. Both can refer to the same volume. |
+| `network` | Network namespace totals including loopback. Bytes, packets, drops, errors and TCP/UDP sockets in use. |
+| `system` | Kernel release, architecture, uptime, load, CPU, memory, swap and pressure as visible to the worker. These can describe the host. |
+
+Use `cgroup.memory_current_bytes` and `memory_max_bytes` for the local group's
+memory budget. A limit of `null` means Linux reported `max` at that level.
+Parent limits may still apply. Missing readings are omitted and an unavailable
+scope is `{}`. Never infer a container limit from system memory. For rates,
+compare cumulative counters such as `cpu_usage_usec`, `io_read_bytes` and
+`rx_bytes` across samples. Start a new baseline on replacement or counter reset.
+
+Both probes require the state store to authorize the controller. A storage
+failure can return HTTP 503 even when the worker process is alive.
+
+Xorgate can retain samples alongside its container history. Polling writes
+nothing to either worker stream, including after termination. The worker reads
+fixed OS counters on demand without launching tools or exposing process
+arguments, environment variables, interface names or filesystem paths.
+
 ## Work and conversation
 
 POST bodies are

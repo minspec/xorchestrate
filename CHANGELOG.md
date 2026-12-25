@@ -15,6 +15,8 @@ for when entries are written and [releases](docs/releases.md) for the procedure.
   includes status and organization queries, keyed command replay and a durable
   termination receipt. Install the optional `communications` extra. To upgrade
   a draft worker store, supply the original setup once before moving endpoints.
+- Managed workers expose authenticated Linux resource diagnostics and report
+  uptime, last successful command and pending publication on both streams.
 
 ### Changed
 

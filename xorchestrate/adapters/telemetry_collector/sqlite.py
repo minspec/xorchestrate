@@ -310,6 +310,12 @@ class SQLiteRepository:
             result.append(item)
         return result
 
+    def publication_backlog(self, project_id, after):
+        # Seek by rowid. The scope index groups by event type before sequence.
+        return self.db.execute("""SELECT count(*),
+            (SELECT captured_at FROM events NOT INDEXED WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT 1)
+            FROM events NOT INDEXED WHERE project_id=? AND sequence>?""", (project_id, after) * 2).fetchone()
+
     def status(self):
         row = self.db.execute("SELECT count(*),max(sequence) FROM events").fetchone()
         latest = self.db.execute("SELECT captured_at FROM events ORDER BY sequence DESC LIMIT 1").fetchone()

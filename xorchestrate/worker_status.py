@@ -73,7 +73,7 @@ def _capabilities(app, actor):
     return sorted(names), complete
 
 
-def status(app, setup, state, publication):
+def status(app, setup, state, outbox, describe_backlog):
     actor = setup["actor"]
     active = None
     storage = "available"
@@ -89,14 +89,25 @@ def status(app, setup, state, publication):
             storage = "unavailable"
         if storage == "available" and state == "running":
             names, complete = _capabilities(app, actor)
+    try:
+        events, after = outbox.positions()
+    except Exception:
+        events, after = None, None
+    backlog = {"events": describe_backlog(events), "telemetry": None}
     telemetry = "disabled"
     if app.telemetry is not None:
         try:
-            telemetry = "available" if app.telemetry.status()["status"] == "ready" else "unavailable"
+            inspect = getattr(app.telemetry, "publication_backlog", None)
+            position = inspect(after) if after is not None and callable(inspect) else None
+            if position is not None:
+                backlog["telemetry"] = describe_backlog(position)
+                telemetry = "available"
+            else:
+                telemetry = "available" if app.telemetry.status()["status"] == "ready" else "unavailable"
         except Exception:
             telemetry = "unavailable"
     ready = state == "running" and storage == "available"
-    operations = ["worker_status", "organization", "get_work", "events", "inbox", "termination"]
+    operations = ["worker_status", "diagnostics", "organization", "get_work", "events", "inbox", "termination"]
     if telemetry == "available":
         operations.append("telemetry_events")
     if ready:
@@ -104,7 +115,8 @@ def status(app, setup, state, publication):
     return {"orchestration_id": setup["orchestration_id"], "state": state, "ready": ready, "accepting_work": ready,
             "supported_versions": {"api": [1], "setup": [1], "runtime": [1]}, "operations": operations,
             "capabilities": names, "capabilities_complete": complete, "storage": storage, "telemetry": telemetry,
-            "http": "available", "publication": publication, "configured_agents": [a["actor_id"] for a in setup["agents"]],
+            "http": "available", "publication": outbox.publication, "publication_backlog": backlog,
+            "configured_agents": [a["actor_id"] for a in setup["agents"]],
             "active_agents": active}
 
 

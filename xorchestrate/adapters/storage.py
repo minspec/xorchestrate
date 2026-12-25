@@ -137,6 +137,10 @@ class _MemoryTransaction(_Transaction):
         self.log.append(_encode(event))
         return len(self.log)
 
+    def event_position(self) -> int:
+        self._check()
+        return len(self.log)
+
     def events(self, after: int = 0, limit: int = 100) -> list[JSON]:
         self._check()
         _page(after, limit)
@@ -249,6 +253,10 @@ class _SQLiteTransaction(_Transaction):
         self._check()
         cursor = self.connection.execute("INSERT INTO events (data) VALUES (?)", (_encode(event),))
         return cursor.lastrowid
+
+    def event_position(self) -> int:
+        self._check()
+        return self.connection.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
 
     def events(self, after: int = 0, limit: int = 100) -> list[JSON]:
         self._check()
