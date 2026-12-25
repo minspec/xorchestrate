@@ -5,6 +5,12 @@
     "tests/hexagonal"
   ],
   "families": {
+    "communications": {
+      "guarantee": "Setup binds the agent graph across replacement. Authenticated commands target individual sessions, replay keyed receipts and correlate committed events. Independent publication and termination retain durable positions across hub outages and restart.",
+      "modules": {
+        "tests/hexagonal/test_communications.py": "adapter"
+      }
+    },
     "orchestration": {
       "guarantee": "Work, actors and configured policies preserve owner intent, validation and application composition through injected ports; effect failures retain safe public diagnostics and known outcomes without repeating effects.",
       "modules": {

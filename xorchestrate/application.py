@@ -26,6 +26,7 @@ from .capability_execution import (
     private_error,
     request_binding,
 )
+from .communications import CURRENT_REQUEST, local_request
 from .delivery import DeliveryMixin
 from .effects import EffectJournalMixin
 from .inspection import InspectionProjector
@@ -195,6 +196,8 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
                 raise OrchestrationError("Telemetry authority changed during the read.", "conflict")
             return result
         scope = {"actor": actor, "action": action}
+        if telemetry_run_id is None and (request := CURRENT_REQUEST.get()):
+            telemetry_run_id = request.run_id
         if telemetry_run_id is not None:
             # This is trusted host-supplied correlation, never a tool-result
             # instruction or an extra field inferred from caller action JSON.
@@ -377,6 +380,13 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
         context["acceptance_basis"] = self.work_acceptance.context(work.key) if work else None
         return context
 
+    def authorize_command(self, action: str, arguments: JSON, actor: str) -> None:
+        """Authorize a controller command against the current application context."""
+        context = self._context(actor, arguments)
+        self._authorize(action, context)
+        with self.store.transaction() as tx:
+            self._verify_context(tx, context)
+
     def _authorize(self, action: str, context: JSON) -> None:
         if action in {"start_session", "reconnect_session"} and context.get("resume_source"):
             self._authorize("send_session", context["resume_source"])
@@ -424,6 +434,8 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
 
     def _event(self, tx: Transaction, name: str, actor: str, **data: Any) -> None:
         event = {"type": name, "actor": actor, "at": self.clock(), **deepcopy(data)}
+        if request := CURRENT_REQUEST.get():
+            event["request_id"] = request.request_id
         if (worktree := current_worktree()) is not None:
             event.setdefault("worktree", worktree)
         tx.emit(event)
@@ -446,11 +458,15 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
     def _create_work(self, args: JSON, actor: str, context: JSON) -> JSON:
         with self.store.transaction() as tx:
             self._verify_context(tx, context)
+            request = local_request(actor, "create_work")
+            if request and (receipt := request.lookup(tx)):
+                return receipt
             record = self._create(tx, "work", actor, {
                 "goal": args["goal"], "title": args.get("title", args["goal"]), "status": "open",
                 "inputs": args.get("inputs", {}), "context": args.get("context", {}), "metadata": args.get("metadata", {}),
             })
-            return {"work": record_view(record)}
+            result = {"work": record_view(record)}
+            return request.save(tx, result) if request else result
 
     def _get_work(self, args: JSON, actor: str, context: JSON) -> JSON:
         return self.inspection.inspect_snapshot("get_work", actor, context, lambda tx: self._work_snapshot(tx, args["work_id"]))
@@ -498,6 +514,9 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
     def _assign(self, args: JSON, actor: str, context: JSON) -> JSON:
         with self.store.transaction() as tx:
             self._verify_context(tx, context)
+            request = local_request(actor, "assign")
+            if request and (receipt := request.lookup(tx)):
+                return receipt
             self._require(tx, "actor", args["actor_id"])
             self._require(tx, "work", args["work_id"])
             role = args.get("role", "")
@@ -506,7 +525,8 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
                 and record.data.get("actor_id") == args["actor_id"]
                 and record.data.get("role", "") == role), None)
             record = existing or self._create(tx, "assignment", actor, {**args, "role": role})
-            return {"assignment": record_view(record)}
+            result = {"assignment": record_view(record)}
+            return request.save(tx, result) if request else result
 
     def _relate(self, args: JSON, actor: str, context: JSON) -> JSON:
         with self.store.transaction() as tx:
@@ -541,6 +561,9 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
             raise OrchestrationError("The destination did not resolve to any recipients.", "no_recipients")
         with self.store.transaction() as tx:
             self._verify_context(tx, context)
+            request = local_request(actor, "send_message")
+            if request and (receipt := request.lookup(tx)):
+                return receipt
             for recipient in recipients:
                 self._require(tx, "actor", recipient)
             record = self._create(tx, "message", actor, {
@@ -549,6 +572,8 @@ class Application(SessionLifecycleMixin, EffectJournalMixin, DeliveryMixin):
             })
             self._queue_deliveries(tx, record, actor)
             result = {"message": record_view(record)}
+            if request:
+                request.save(tx, result)
         if self.delivery_scheduler.dispatch_on_enqueue:
             try:
                 result["dispatch"] = self.call("dispatch_deliveries", {"message_id": record.key}, actor=actor)

@@ -54,8 +54,20 @@ __all__ = [
     "PullRequestHost", "PullRequestWorkspace", "ReceiptPolicy", "RepositoryHosting", "ResumableSessionDriver", "RoutingPolicy", "SessionDriver",
     "SessionSelection", "StateStore", "TelemetrySink", "Transaction", "VersionControl", "WorktreeLocation",
     "AttachInstruction", "HostedTerminal", "InventoryItem", "TerminalClosure", "TerminalCommand", "TerminalHost",
-    "InterruptedSession", "RecoveryPolicy",
+    "InterruptedSession", "RecoveryPolicy", "CommandPort", "EventPublisher",
 ]
+
+
+class CommandPort(Protocol):
+    """Run a validated action as the principal authenticated by the inbound adapter."""
+
+    def call(self, action: str, arguments: JSON, actor: str) -> JSON: ...
+
+
+class EventPublisher(Protocol):
+    """Return after acceptance, or raise to leave the event pending for retry."""
+
+    def publish(self, event_id: str, event: JSON) -> None: ...
 
 
 @dataclass(frozen=True)

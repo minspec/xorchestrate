@@ -73,8 +73,9 @@ def command_options(options: dict, key: str = "command") -> dict:
         raise OrchestrationError("pass_env must list environment variable names.", "invalid_configuration")
     # The explicit default prevents unrelated host credentials reaching a tool.
     env = dict(os.environ) if inherit else {}
-    # The release handoff marker belongs to xorchestrate itself, never to launched tools.
-    env.pop("XORCHESTRATE_HANDOFF", None)
+    # Inheriting an environment must not implicitly grant controller or database access.
+    for private in ("XORCHESTRATE_HANDOFF", "XORCHESTRATE_HTTP_TOKEN", "XORCHESTRATE_MERCURE_TOKEN", "XORCHESTRATE_POSTGRES_DSN"):
+        env.pop(private, None)
     env.update({name: os.environ[name] for name in pass_env if name in os.environ})
     env.update({name: resolve_repo(value) for name, value in environment.items()})
     return {"args": [resolve_repo(arg) for arg in command], "cwd": None if cwd is None else resolve_repo(cwd),

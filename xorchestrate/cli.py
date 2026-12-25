@@ -116,6 +116,8 @@ def _parser():
     parser.add_argument("--max-pending-requests", type=int, default=64, help="MCP admission bound per worker pool")
     # upgrade-step is internal: it is left out of the listed commands.
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    worker = commands.add_parser("worker", help="Run one managed orchestration from external setup")
+    worker.add_argument("--setup", required=True, help="Trusted startup JSON file, or - for stdin")
     commands.add_parser("describe", help="List application operations and input schemas")
     call = commands.add_parser("call", help="Run one operation; read JSON from stdin by default")
     call.add_argument("action")
@@ -752,6 +754,10 @@ def main(argv=None):
     if args.command == "connect" and args.connection_actor == "":
         parser.error("--actor must be nonempty.")
     try:
+        if args.command == "worker":
+            from .external import run_worker
+            run_worker(args.setup)
+            return 0
         if args.command not in PROJECT_COMMANDS:
             return _operator_command(args)
         # No project, no run (D15): the refusal names `xorchestrate init`.

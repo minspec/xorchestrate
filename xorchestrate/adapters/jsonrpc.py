@@ -165,7 +165,7 @@ class JsonLineProcess(TelemetrySource):
     """
 
     def __init__(self, options: dict, request_handler: Callable | None = None, *,
-                 jsonrpc: bool = True, notification_handler: Callable | None = None,
+                 jsonrpc: bool = True, notification_handler: Callable | None = None, retain_notifications=True,
                  telemetry_observer=None, telemetry_context=None, application_callback_methods=()):
         self.timeout = positive_number(options, "timeout", 30)
         self.shutdown_timeout = positive_number(options, "shutdown_timeout", 0.2)
@@ -186,6 +186,7 @@ class JsonLineProcess(TelemetrySource):
         # result shape. Generic callbacks retain their ordinary wire capture.
         self.application_callback_methods = frozenset(application_callback_methods)
         self.notification_handler = notification_handler
+        self.retain_notifications = retain_notifications
         self.jsonrpc = jsonrpc
         self._state = threading.RLock()
         self._write_lock = threading.Lock()
@@ -287,6 +288,9 @@ class JsonLineProcess(TelemetrySource):
             if not isinstance(params, (dict, list)):
                 raise OrchestrationError("Invalid JSON-RPC parameters.", "provider_protocol")
             if "id" not in packet:
+                if not self.retain_notifications and self.notification_handler is not None:
+                    self.notification_handler(packet["method"], params)
+                    return
                 size = len(encode_json(packet))
                 with self._state:
                     if len(self._notifications) >= self.max_pending or self._notification_bytes + size > self.max_output:

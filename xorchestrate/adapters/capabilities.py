@@ -120,6 +120,7 @@ class CLIProvider(TelemetrySource):
             command_options(self.options, "discovery_command")
         elif "capabilities" not in self.options:
             raise OrchestrationError("CLI provider requires capabilities or discovery_command.", "invalid_configuration")
+        self.discovery_is_local = "discovery_command" not in self.options
         self._closed = False
         self._capabilities: dict[str, Capability] = {}
         self._outputs: dict = {}
