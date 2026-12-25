@@ -100,6 +100,7 @@ class PostgresStore:
         self._lock = threading.RLock()
         self._active = False
         self._closed = False
+        self._worker = False
         self._connection = db = connect()
         try:
             with db.transaction():
@@ -116,6 +117,15 @@ class PostgresStore:
             db.close()
             raise
 
+    def claim_worker(self):
+        # The database session owns this lock. A dead container needs no unlock RPC.
+        claimed, = self._connection.execute(
+            "SELECT pg_try_advisory_lock(hashtext(current_schema), hashtext('xorchestrate.worker'))"
+        ).fetchone()
+        if not claimed:
+            raise Conflict("Another worker owns this store.")
+        self._worker = True
+
     @contextmanager
     def transaction(self):
         with self._lock:
@@ -124,6 +134,9 @@ class PostgresStore:
             if self._active:
                 raise RuntimeError("Nested transactions are not supported.")
             if self._connection.closed:
+                if self._worker:
+                    # Another controller may already hold the lock on a replacement connection.
+                    raise OrchestrationError("Worker lost its database session.", "storage_error")
                 self._connection = connect()
             db = self._connection
             tx = _PostgresTransaction(db)

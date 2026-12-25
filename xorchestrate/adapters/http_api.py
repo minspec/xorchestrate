@@ -11,15 +11,23 @@ _POST = {"work": "create_work", "assignments": "assign", "messages": "send_messa
 _PAGES = {"events": "events", "telemetry": "telemetry_events"}
 _SESSION = {"messages": "send_session", "stop": "stop_session"}
 _STATUS = {
-    "server_draining": 503, "invalid_request": 400, "invalid_arguments": 400, "no_recipients": 400,
+    "storage_error": 503, "server_draining": 503, "invalid_request": 400, "invalid_arguments": 400, "no_recipients": 400,
     "denied": 403, "forbidden": 403, "review_required": 403, "not_found": 404,
     "conflict": 409, "invalid_state": 409, "stale_session": 409, "operation_unresolved": 409,
     "operation_unknown": 409, "result_unapplied": 409, "operation_failed": 502, "telemetry_unavailable": 503,
 }
 
 
-def _route(path):
+def _route(path, method):
     match path.split("/"):
+        case ["", "v1", "status"]:
+            return "GET", "worker_status", {}
+        case ["", "v1", "organization"]:
+            return "GET", "organization", {}
+        case ["", "v1", "termination"]:
+            if method == "POST":
+                return "POST", "terminate", {}
+            return "GET", "termination", {}
         case ["", "v1", "inbox"]:
             return "GET", "inbox", {}
         case ["", "v1", name] if name in _POST:
@@ -64,12 +72,12 @@ class HttpApi:
             return 401, {"error": "unauthorized"}
         try:
             # WSGI exposes the unquoted request path as Latin-1 encoded octets.
-            route = _route(environ.get("PATH_INFO", "").encode("latin-1").decode("utf-8"))
+            route = _route(environ.get("PATH_INFO", "").encode("latin-1").decode("utf-8"), environ["REQUEST_METHOD"])
             if route is None:
                 return 404, {"error": "not_found"}
             method, action, arguments = route
             if environ["REQUEST_METHOD"] != method:
-                headers.append(("Allow", method))
+                headers.append(("Allow", "GET, POST" if action == "termination" else method))
                 return 405, {"error": "method_not_allowed"}
             query = environ.get("QUERY_STRING", "")
             if query and action not in _PAGES.values():
@@ -99,7 +107,7 @@ class HttpApi:
         except ValueError:
             return 400, {"error": "invalid_request"}
         try:
-            return 200, self._commands.call(action, arguments, self._actor)
+            return (202 if action == "terminate" else 200), self._commands.call(action, arguments, self._actor)
         except OrchestrationError as error:
             if error.code not in _STATUS:
                 return 500, {"error": "internal_error"}

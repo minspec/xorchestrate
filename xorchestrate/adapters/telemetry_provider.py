@@ -13,6 +13,8 @@ from ..telemetry_actions import TELEMETRY_OPERATIONS
 
 
 class TelemetryProvider:
+    discovery_is_local = True
+
     def __init__(self, options=None):
         options = {} if options is None else options
         if not isinstance(options, dict) or options.keys() - {"operations"}:

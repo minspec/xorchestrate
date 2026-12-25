@@ -55,6 +55,7 @@
         "xorchestrate.activity",
         "xorchestrate.application",
         "xorchestrate.communications",
+        "xorchestrate.worker_status",
         "xorchestrate.delivery",
         "xorchestrate.effects",
         "xorchestrate.exchange",
@@ -310,6 +311,7 @@
         "xorchestrate.bridge",
         "xorchestrate.cli",
         "xorchestrate.external",
+        "xorchestrate.worker",
         "xorchestrate.installation",
         "xorchestrate.mcp",
         "xorchestrate.server"

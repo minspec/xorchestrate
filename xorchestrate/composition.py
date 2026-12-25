@@ -177,6 +177,25 @@ class Runtime:
         # Non-fatal configuration findings, such as a missing format version.
         self.warnings = tuple(warnings)
 
+    def close_execution(self):
+        """Stop observation producers while keeping state, policy and history available for readback."""
+        app = self.application
+        producers = (*app.sessions.values(), *app.evaluators.values(), *app.providers.values())
+        failed = False
+        for resource in producers:
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    failed = True
+                    continue
+                self._resources[:] = [r for r in self._resources if r is not resource]
+        app.runtime_closed()
+        if failed:
+            raise OrchestrationError("One or more execution adapters failed to close.", "cleanup_failed")
+        return producers
+
     def close(self):
         errors = []
         while self._resources:

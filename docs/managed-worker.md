@@ -19,6 +19,7 @@ and topic at the deployment. Give each orchestration a distinct private topic.
 
 ```json
 {
+  "setup_version": 1,
   "orchestration_id": "review-42",
   "actor": "controller",
   "lead": "primary",
@@ -77,32 +78,55 @@ secrets are excluded from implicit subprocess environment inheritance. Keep
 secrets out of context and messages. Protect the database, setup mount and topic
 as sensitive application data.
 
+## Readiness and organization
+
+Authenticate every request with `Authorization: Bearer <controller token>`.
+
+- `GET /v1/status` returns the orchestration ID, supported versions, lifecycle
+  state, readiness, operations, configured and active agent IDs, and separate
+  indicators for storage, telemetry, HTTP and publication. Wait for the expected
+  ID and `ready: true` before assigning work. An unavailable hub does not block
+  admission. Publication reports the last attempt and starts as `unknown`.
+- `capabilities` lists individual authorized names from providers that explicitly
+  support local discovery. `capabilities_complete: false` signals partial
+  discovery. A readiness probe never launches an external discovery process.
+  Guardrails still decide individual requests.
+- `GET /v1/organization` returns registered agents and roles, relationships,
+  assignments and conversations. Compare this with the desired organization
+  held by Xorgate. A conversation is active only when the running worker owns it.
+
 ## Work and conversation
 
-Send `Authorization: Bearer <controller token>` on every request. POST bodies are
+POST bodies are
 JSON objects with `Content-Type: application/json` and a 1 MiB limit. All paths
 below are relative to `/v1`. Substitute the returned `work.id` for W and
 `session.id` for S.
 
 | Request | Body or response |
 | --- | --- |
-| POST /work | `{"goal":"Check the change","inputs":{"revision":"42"}}` |
-| POST /assignments | `{"work_id":"W","actor_id":"primary","role":"lead"}` |
-| POST /sessions | `{"work_id":"W","idempotency_key":"start-42"}` starts the lead. Optional `actor_id` selects another configured agent. |
-| POST /sessions/S/messages | `{"message":{"text":"Focus on rollback."},"idempotency_key":"turn-2"}` |
-| POST /messages | `{"work_id":"W","thread_id":"review","destination":{"actor":"reader"},"body":"Review the tests."}` |
+| POST /work | `{"request_id":"create-42","goal":"Check the change","inputs":{"revision":"42"}}` |
+| POST /assignments | `{"request_id":"assign-42","work_id":"W","actor_id":"primary","role":"lead"}` |
+| POST /sessions | `{"work_id":"W","request_id":"start-42"}` starts the lead. Optional `actor_id` selects another configured agent. |
+| POST /sessions/S/messages | `{"message":{"text":"Focus on rollback."},"request_id":"turn-2"}` |
+| POST /messages | `{"request_id":"ask-42","work_id":"W","thread_id":"review","destination":{"actor":"reader"},"body":"Review the tests."}` |
 | GET /inbox | Unacknowledged messages addressed to the controller |
 | GET /work/W | Work, assignments, session summaries and explicitly reported results |
 | GET /events?after=0&limit=100 | Committed events ordered by `seq` |
 | GET /telemetry?after=0&limit=100 | Observation metadata and supported agent text. Continue with `next_after`. |
-| POST /sessions/S/stop | `{"idempotency_key":"stop-42"}` |
+| POST /sessions/S/stop | `{"request_id":"stop-42"}` |
 
 An assignment records responsibility. Starting a conversation sends the work
 goal, inputs, context, controller reply address, lead, team, relationships,
-shared brief and the selected agent's brief. Reuse the same key and arguments
-to retry start, direct send or stop. Replay returns the original receipt.
-Read the work snapshot for subsequent changes. Creating work and posting routed
-messages have no retry key.
+shared brief and the selected agent's brief.
+
+Generate one opaque `request_id` per mutation, for example a UUID. Reuse that
+ID and body after losing a response. Successful replay returns the original
+receipt under current authorization, including after restart. Reuse for a
+different action or payload returns 409. Use a GET for current state.
+Command events and associated application telemetry include `request_id`.
+Independent agent notifications can arrive later with only conversation IDs.
+Session operations still accept `idempotency_key` as an alias. Unkeyed work,
+assignment and routed-message calls remain accepted without replay protection.
 
 Use direct sends for live steering. A routed message enters the recipient's
 inbox. Immediate dispatch depends on the configured delivery scheduler. A driver
@@ -126,8 +150,49 @@ because a crash after acknowledgement can repeat an update. Work events and
 telemetry have independent sequences. Message bodies are included only when
 visible in the controller's inbox. Use the two GET feeds for catch-up.
 
-Restart with the same document and store. A different orchestration ID or
-changed setup is rejected. Credentials may rotate outside the document.
-A replacement process recovers history and pending publication. Live child
-processes do not survive container removal. Start a fresh conversation with a
-new key to continue work after replacement.
+Reconcile HTTP and live updates by `(orchestration_id, stream, sequence)`. Use
+`seq` in the application log and `sequence` in HTTP telemetry. On Mercure,
+`type: telemetry` identifies the telemetry stream and `seq` is its position.
+The telemetry HTTP `event_id` matches Mercure `observation_id`.
+
+Both the outer `setup_version` and `runtime.version` default to 1. To upgrade
+an older whole-document binding, present the original document once, optionally
+adding `setup_version: 1`. After that, the HTTP bind address, port, hub URL and
+environment secrets can change. Keep the private topic, team, instructions,
+runtime and orchestration ID stable. A different setup needs its own store.
+
+Stop the previous worker before replacement. The PostgreSQL and local SQLite
+adapters reject overlapping owners. Use a direct PostgreSQL session or session
+pooling. A lost database connection requires worker replacement to reacquire
+ownership. A replacement recovers history and pending publication. After an
+unexpected exit, `previous_exit: unconfirmed` warns that there was no final
+receipt. Live children end with the container. Start a new conversation with a
+fresh request ID to continue the work.
+
+## Controlled termination
+
+Send `POST /v1/termination` with a future deadline including the UTC offset.
+The optional reason is retained with the receipt.
+
+```json
+{"request_id":"end-42","deadline":"2030-01-02T12:30:00Z","reason":"Review window closed"}
+```
+
+1. HTTP 202 acknowledges durable admission. Retrying returns the same 202
+   body. New mutations receive 503. Already committed requests can still replay.
+2. Poll `GET /v1/termination`. It returns 404 before a request, then 200 with
+   `state: draining`. The worker finishes admitted commands, disconnects live
+   conversations and drains observation producers.
+3. Record the immutable `state: terminated`, `outcome: confirmed` receipt before
+   removing the container. It lists work without a current acceptance, pending
+   deliveries, interrupted sessions and operations, unresolved operations,
+   evidence IDs and `durable_positions` for `events` and `telemetry`. Check
+   `telemetry_complete` separately for capture gaps. `publication_pending` is
+   true at commit because the final event itself still awaits delivery.
+4. If cleanup cannot be confirmed or a replacement finds an unfinished drain,
+   the state is `interrupted` with `outcome: unconfirmed`. Never infer a clean
+   shutdown from a timeout or a dead container. Xorgate records a forced removal.
+
+The listener stays up for authenticated readback. Reopening a terminated or
+interrupted store preserves that state. A Mercure outage never blocks the
+receipt. The publisher can catch up when the hub returns.

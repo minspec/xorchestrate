@@ -1,4 +1,5 @@
 """WSGI client and local HTTP peer with controllable publication receipts."""
+import hashlib
 import json
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -75,3 +76,9 @@ def postgres_schema(dsn, monkeypatch):
             yield
         finally:
             db.execute(psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
+
+
+def legacy_binding(config):
+    """The original managed worker hashed the entire unversioned startup document."""
+    wire = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+    return {"id": config["orchestration_id"], "setup": hashlib.sha256(wire).hexdigest()}

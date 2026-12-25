@@ -8,6 +8,8 @@ from .pr_workspace import GitPRWorkspace
 
 
 class PullRequestProvider(PullRequestOperations):
+    discovery_is_local = True
+
     def __init__(self, options=None, *, store, state_engine=None):
         options = options or {}
         if not isinstance(options, dict) or options.keys() - {"github", "git", "read_repositories"}:

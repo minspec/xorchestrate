@@ -9,9 +9,11 @@ from pathlib import Path
 
 from .adapters.http_api import HttpApi
 from .adapters.mercure import MercurePublisher
-from .communications import ManagedCommands, Outbox, validate_team
+from .communications import Outbox, validate_team
 from .composition import TelemetryDefaults, build, load_config, read_json
-from .model import OrchestrationError, canonical_digest, public_error_code
+from .model import OrchestrationError, public_error_code
+from .worker import Worker
+from .worker_status import bind_setup, validate_version
 
 _LOG = logging.getLogger(__name__)
 
@@ -24,9 +26,10 @@ def _check(condition, message):
 @contextmanager
 def worker_runtime(setup):
     """Compose from a trusted deployment document, before opening the HTTP listener."""
-    allowed = {"orchestration_id", "runtime", "actor", "agents", "lead", "relationships", "context",
+    allowed = {"setup_version", "orchestration_id", "runtime", "actor", "agents", "lead", "relationships", "context",
                "instructions", "http", "mercure"}
     _check(isinstance(setup, dict) and not setup.keys() - allowed, "Unexpected worker setup fields.")
+    validate_version(setup)
     identity = setup.get("orchestration_id")
     _check(isinstance(identity, str) and identity.strip(), "Supply an orchestration_id.")
     validate_team(setup)
@@ -61,26 +64,25 @@ def worker_runtime(setup):
         _check(all(a["driver"] in app.sessions for a in setup["agents"]), "An agent references an unknown driver.")
         if app.telemetry is not None:
             _check(app.telemetry.status().get("status") != "unavailable", "Configured telemetry is unavailable.")
-        commands = ManagedCommands(app, setup)
+        claim = getattr(app.store, "claim_worker", None)
+        if callable(claim):
+            claim()
+        bind_setup(app.store, setup)
+        outbox = Outbox(app, publisher, stream=identity, actor=setup["actor"])
+        commands = Worker(runtime, setup, outbox)
         try:
             api = HttpApi(commands, actor=setup["actor"], token=token)
         except ValueError as exc:
             raise OrchestrationError("Invalid HTTP service credential.", "invalid_configuration") from exc
-        # A restarted container may resume its log. A different session must use fresh storage.
-        with app.store.transaction() as tx:
-            owner = tx.get("orchestration", "owner")
-            binding = {"id": identity, "setup": canonical_digest(setup)}
-            if owner is None:
-                _check(not tx.events(limit=1), "Worker storage already contains unrelated events.")
-                tx.put("orchestration", "owner", binding)
-            else:
-                _check(owner.data == binding, "This store belongs to a different orchestration or setup.")
         for driver in app.sessions.values():
             use_log = getattr(driver, "use_observer_only", None)
             if callable(use_log):
                 use_log()
         commands.provision()
-        yield api, Outbox(app, publisher, stream=identity, actor=setup["actor"])
+        try:
+            yield api, outbox
+        finally:
+            commands.close()
 
 
 def _publish(outbox, stop):

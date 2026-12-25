@@ -11,9 +11,10 @@ for when entries are written and [releases](docs/releases.md) for the procedure.
 
 - [Managed worker](docs/managed-worker.md) for one externally configured
   orchestration per container, with HTTP work and conversation commands, private
-  Mercure updates and PostgreSQL storage for state and telemetry. Install the
-  optional `communications` extra for this entry point. No existing setup migration
-  is required.
+  Mercure updates and PostgreSQL storage for state and telemetry. Version 1
+  includes status and organization queries, keyed command replay and a durable
+  termination receipt. Install the optional `communications` extra. To upgrade
+  a draft worker store, supply the original setup once before moving endpoints.
 
 ### Changed
 

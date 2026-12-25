@@ -1,10 +1,11 @@
 """Managed work and publication over existing application actions and committed logs."""
 import json
+from contextvars import ContextVar
 
 from .actions import ACTIONS
 from .capability_execution import observation_scope
-from .model import JSON, OrchestrationError, canonical_digest
-from .ports import CommandPort, EventPublisher
+from .model import JSON, Conflict, OrchestrationError, canonical_digest
+from .ports import EventPublisher
 from .schema import validate
 
 
@@ -47,7 +48,7 @@ def _message(value):
 
 
 def _event(value):
-    event = _only(value, "seq", "type", "actor", "at", "record_id", "work_id", "session_id", "message_id",
+    event = _only(value, "seq", "type", "request_id", "actor", "at", "record_id", "work_id", "session_id", "message_id",
                   "operation_id", "delivery_id", "replacement_session_id", "version", "target")
     if value["type"] in {"work.created", "work.updated"}:
         event["work_id"] = value["record_id"]
@@ -58,6 +59,9 @@ def _observation(raw):
     # Expose identifiers and explicitly typed replies, never driver handles, tool I/O or raw frames.
     row = _only(raw, "sequence", "event_id", "event_type", "captured_at", "completeness")
     row["context"] = _only(raw["context"], "work_id", "session_id", "operation_id", "actor", "action")
+    run = raw["context"].get("run_id")
+    if isinstance(run, str) and run.startswith(_COMMAND_RUN):
+        row["context"]["request_id"] = run.removeprefix(_COMMAND_RUN)
     if raw["event_type"] == "native.native_notification" and raw["event_id"].startswith("native:"):
         payload = raw.get("payload")
         if isinstance(payload, dict) and isinstance(payload.get("agent_text"), str):
@@ -65,10 +69,71 @@ def _observation(raw):
     return row
 
 
+_COMMAND_RUN = "worker-request:"
+_SESSIONS = {"start_session", "send_session", "stop_session"}
+_LOCAL = {"create_work", "assign", "send_message"}
+CURRENT_REQUEST = ContextVar("command_request", default=None)
+
+
+class CommandRequest:
+    """One controller namespace per worker store. Persist only the public receipt."""
+
+    def __init__(self, actor, action, arguments):
+        self.actor, self.action = actor, action
+        self.arguments = dict(arguments)
+        identifier = self.arguments.pop("request_id", None)
+        if "request_id" in arguments and (not isinstance(identifier, str) or not identifier.strip()):
+            raise OrchestrationError("Expected a nonempty request_id.", "invalid_arguments")
+        if action in _SESSIONS:
+            # Existing session clients can keep using the effect journal's key.
+            if identifier and self.arguments.get("idempotency_key", identifier) != identifier:
+                raise OrchestrationError("Conflicting request identifiers.", "invalid_arguments")
+            if identifier:
+                self.arguments["idempotency_key"] = identifier
+            identifier = self.arguments.get("idempotency_key")
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise OrchestrationError("Supply a request_id.", "invalid_arguments")
+        self.request_id = identifier
+        self.run_id = _COMMAND_RUN + identifier if identifier else None
+        self.key = canonical_digest([actor, identifier])
+        self.fingerprint = canonical_digest([action, self.arguments])
+
+    def _record(self, tx):
+        record = tx.get("command", self.key)
+        if record and record.data["fingerprint"] != self.fingerprint:
+            raise Conflict("Request identifier already used for another command.")
+        return record
+
+    def lookup(self, tx):
+        record = self._record(tx)
+        return record.data.get("receipt") if record else None
+
+    def reserve(self, tx):
+        # A session effect spans transactions. Its own journal handles interrupted attempts.
+        if not self._record(tx):
+            tx.put("command", self.key, {"fingerprint": self.fingerprint})
+
+    def save(self, tx, result):
+        record = self._record(tx)
+        if record and "receipt" in record.data:
+            return record.data["receipt"]
+        if self.action == "send_message":
+            result = {"message": _message(result["message"])}
+        receipt = {**result, "request_id": self.request_id}
+        tx.put("command", self.key, {"fingerprint": self.fingerprint, "receipt": receipt},
+               record.version if record else None)
+        return receipt
+
+
+def local_request(actor, action):
+    request = CURRENT_REQUEST.get()
+    return request if request and (actor, action) == (request.actor, request.action) else None
+
+
 class ManagedCommands:
     """Provision named actors and launch only configured agents for assigned work."""
 
-    def __init__(self, app: CommandPort, config: JSON):
+    def __init__(self, app, config: JSON):
         validate_team(config)
         self.app, self.config = app, config
         self.agents = {a["actor_id"]: a for a in config["agents"]}
@@ -87,12 +152,15 @@ class ManagedCommands:
         for edge in self.config.get("relationships", []):
             self.app.call("relate", edge, actor)
 
-    def _start(self, arguments, actor):
+    def _start_arguments(self, arguments):
         selected = arguments.get("actor_id", self.config["lead"])
         if (set(arguments) - {"actor_id", "work_id", "idempotency_key"} or not isinstance(selected, str)
                 or selected not in self.agents or "work_id" not in arguments):
             raise OrchestrationError("Choose a configured agent and work.", "invalid_arguments")
-        agent = self.agents[selected]
+        return {**arguments, "actor_id": selected, "driver": self.agents[selected]["driver"], "specification": {}}
+
+    def _start(self, arguments, actor):
+        agent = self.agents[arguments["actor_id"]]
         work = self.app.call("get_work", {"work_id": arguments["work_id"]}, actor)["work"]
         brief = {"work": _only(work, "id", "goal", "inputs", "context"), "reply_to": actor,
                  "lead": self.config["lead"], "shared": _only(self.config, "instructions", "context"),
@@ -100,23 +168,63 @@ class ManagedCommands:
                  "team": [_only(a, "actor_id", "name", "roles") for a in self.agents.values()],
                  "relationships": [_only(r, "source", "target", "relationship")
                                    for r in self.config.get("relationships", [])]}
-        result = self.app.call("start_session", {**arguments, "actor_id": selected, "driver": agent["driver"],
-                                                 "specification": {}}, actor)
+        result = self.app.call("start_session", arguments, actor)
         session = result["session"]
         # Starting a harness and submitting its first turn are distinct journaled effects.
         self.app.call("send_session", {"session_id": session["id"], "idempotency_key": "brief:" + result["operation_id"],
                                       "message": {"text": json.dumps(brief, ensure_ascii=False)}}, actor)
         return {"session": _session(session), "operation_id": result["operation_id"]}
 
+    def replay(self, action, arguments, actor):
+        """Recover a committed response during drain without admitting a new effect."""
+        return self._command(action, arguments, actor, replay_only=True)
+
     def call(self, action, arguments, actor):
+        return self._command(action, arguments, actor, replay_only=False)
+
+    def _command(self, action, arguments, actor, *, replay_only):
         if actor != self.config["actor"]:
             raise OrchestrationError("Invalid controller.", "denied")
+        if action not in _LOCAL | _SESSIONS:
+            return None if replay_only else self._execute(action, arguments, actor)
+        request = CommandRequest(actor, action, arguments)
+        arguments = request.arguments
         if action == "start_session":
-            return self._start(arguments, actor)
+            arguments = self._start_arguments(arguments)
         if action == "send_session":
             message = arguments.get("message")
             if not isinstance(message, dict) or set(message) != {"text"} or not isinstance(message["text"], str):
                 raise OrchestrationError("Expected a text message.", "invalid_arguments")
+        if not request.request_id:
+            return None if replay_only else self._execute(action, arguments, actor)
+        validate(arguments, ACTIONS[action].input_schema)
+        with self.app.store.transaction() as tx:
+            receipt = request.lookup(tx)
+            if not replay_only and action in _SESSIONS and receipt is None:
+                request.reserve(tx)
+        if receipt is not None:
+            if action in _SESSIONS:
+                # Reuse journal authorization against the actual resolved driver, without new telemetry.
+                with observation_scope({"observation": "none"}):
+                    self.app.call(action, arguments, actor, replay_only=True)
+            else:
+                self.app.authorize_command(action, arguments, actor)
+            return receipt
+        if replay_only:
+            return None
+        token = CURRENT_REQUEST.set(request)
+        try:
+            result = self._execute(action, arguments, actor)
+        finally:
+            CURRENT_REQUEST.reset(token)
+        if action in _SESSIONS:
+            with self.app.store.transaction() as tx:
+                return request.save(tx, result)
+        return {**result, "request_id": request.request_id}
+
+    def _execute(self, action, arguments, actor):
+        if action == "start_session":
+            return self._start(arguments, actor)
         result = self.app.call(action, arguments, actor)
         if action in {"send_session", "stop_session"}:
             return {"session": _session(result["session"]), "operation_id": result["operation_id"]}
@@ -143,6 +251,7 @@ class Outbox:
         self.app, self.publisher, self.actor = app, publisher, actor
         self.orchestration_id = stream
         self.stream = canonical_digest([stream, actor])
+        self.publication = "unknown"
 
     def flush(self, limit=100, *, telemetry=False):
         source = "telemetry_events" if telemetry else "events"
@@ -173,7 +282,12 @@ class Outbox:
                     event["message"] = inbox[event["record_id"]]
             event["event_id"] = "urn:xorchestrate:" + canonical_digest([key, event["seq"]])
             event["orchestration_id"] = self.orchestration_id
-            self.publisher.publish(event["event_id"], event)
+            try:
+                self.publisher.publish(event["event_id"], event)
+            except Exception:
+                self.publication = "unavailable"
+                raise
+            self.publication = "healthy"
             after = event["seq"]
             with self.app.store.transaction() as tx:
                 cursor = tx.put("publication_cursor", key, {"after": after}, cursor.version if cursor else None)

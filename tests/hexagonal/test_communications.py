@@ -1,15 +1,23 @@
 """External service commands and delivery of committed private events."""
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
 from xcontracts.testing import state_store
 
-from tests.hexagonal.contracts.communications import assert_private_update, assert_session_replay
+from tests.hexagonal.contracts.communications import (
+    assert_command_events,
+    assert_private_update,
+    assert_sealed_worker,
+    assert_session_replay,
+)
 from tests.hexagonal.support.application import application, make_store
-from tests.hexagonal.support.communications import TOKEN, hub, postgres_schema, request
+from tests.hexagonal.support.communications import TOKEN, hub, legacy_binding, postgres_schema, request
 from tests.hexagonal.support.delivery import Native
+from tests.hexagonal.support.native import peer_options, wait_for
 from xorchestrate.adapters.http_api import HttpApi
 from xorchestrate.adapters.mercure import MercurePublisher
 from xorchestrate.adapters.policies import RuleGuardrail
@@ -225,6 +233,8 @@ def test_postgres_store_contracts_and_worker_telemetry_survive_replacement(tmp_p
     with postgres_schema(dsn, monkeypatch):
         monkeypatch.chdir(tmp_path)
         with worker_runtime(config) as (api, _):
+            with pytest.raises(OrchestrationError), worker_runtime(config):
+                pytest.fail("Two workers could control one PostgreSQL schema")
             status, created = request(api, "POST", "/v1/work", {"goal": "Preserve evidence"})
             assert status == 200
             work_id = created["work"]["id"]
@@ -240,8 +250,6 @@ def test_postgres_store_contracts_and_worker_telemetry_survive_replacement(tmp_p
 
 
 def test_worker_publishes_agent_text_beyond_the_poll_buffer(tmp_path, monkeypatch, managed_config):
-    from tests.hexagonal.support.native import peer_options
-
     monkeypatch.setenv("XORCHESTRATE_HTTP_TOKEN", TOKEN)
     monkeypatch.setenv("XORCHESTRATE_MERCURE_TOKEN", PUBLISHER)
     monkeypatch.chdir(tmp_path)
@@ -267,3 +275,164 @@ def test_worker_publishes_agent_text_beyond_the_poll_buffer(tmp_path, monkeypatc
     updates = [assert_private_update(sent, TOPIC, PUBLISHER) for sent in received]
     assert [u["text"] for u in updates if u.get("session_id") == session and "text" in u][-3:] == [
         "echo:one", "echo:two", "echo:three"]
+
+
+@pytest.fixture
+def worker_config(managed_config, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XORCHESTRATE_HTTP_TOKEN", TOKEN)
+    monkeypatch.setenv("XORCHESTRATE_MERCURE_TOKEN", PUBLISHER)
+    runtime = {"store": {"adapter": "sqlite", "options": {"path": str(tmp_path / "worker.db")}},
+               "sessions": {"agent": {"adapter": "codex", "options": peer_options("codex", fixture="session")}}}
+    return {**managed_config, "orchestration_id": "review", "runtime": runtime, "http": {"port": 8080},
+            "mercure": {"hub": "https://hub.example.test/.well-known/mercure", "topic": TOPIC}}
+
+
+def test_worker_migrates_unversioned_binding_and_keeps_operational_identity(worker_config):
+    path = worker_config["runtime"]["store"]["options"]["path"]
+    with closing(make_store("sqlite", path)) as store:
+        with store.transaction() as tx:
+            tx.put("orchestration", "owner", legacy_binding(worker_config))
+        work = application(store).call("create_work", {"goal": "Prior request"}, actor="controller")["work"]
+    with worker_runtime({**worker_config, "setup_version": 1}):
+        pass
+    moved = {**worker_config, "http": {"host": "localhost", "port": 9090}}
+    with worker_runtime(moved) as (api, _):
+        assert request(api, "GET", f"/v1/work/{work['id']}")[1]["work"] == work
+    for changes in ({"setup_version": True}, {"setup_version": 2}, {"instructions": "Change the task"},
+                    {"mercure": {**moved["mercure"], "topic": TOPIC + "/other"}}):
+        with pytest.raises(OrchestrationError), worker_runtime({**moved, **changes}):
+            pytest.fail(f"Unexpected setup accepted: {changes.keys()}")
+
+
+def test_worker_status_distinguishes_configured_active_and_actual_organization(worker_config):
+    worker_config["runtime"]["providers"] = {
+        "static": {"adapter": "cli", "options": {"command": ["inert"],
+                   "capabilities": [{"name": "read", "input_schema": {"type": "object"}}]}},
+        "dynamic": {"adapter": "cli", "options": {"command": ["inert"], "discovery_command": ["inert"]}},
+    }
+    with worker_runtime(worker_config) as (api, outbox):
+        get = partial(request, api, "GET")
+        for path in ("/v1/status", "/v1/organization"):
+            assert get(path, token=None)[0] == 401
+        status, info = get("/v1/status")
+        assert status == 200 and info["orchestration_id"] == "review"
+        assert info["ready"] and info["accepting_work"] and info["state"] == "running"
+        assert set(info["configured_agents"]) == {"primary", "reader"} and info["active_agents"] == []
+        assert info["supported_versions"]["setup"] == [1]
+        assert info["storage"] == info["telemetry"] == "available" and "create_work" in info["operations"]
+        assert info["capabilities"] == ["static/read"] and not info["capabilities_complete"]
+        outbox.app.call("update_actor", {"actor_id": "reader", "expected_version": 1, "changes": {"roles": ["auditor"]}})
+        post = partial(request, api, "POST")
+        work = post("/v1/work", {"goal": "Inspect"})[1]["work"]["id"]
+        start = post("/v1/sessions", {"work_id": work, "idempotency_key": "start"})[1]["session"]
+        assert get("/v1/status")[1]["active_agents"] == ["primary"]
+        with hub(503) as (url, _):
+            outbox.publisher = MercurePublisher(url, TOPIC, PUBLISHER)
+            with pytest.raises(OSError):
+                outbox.flush()
+        status, info = get("/v1/status")
+        assert status == 200 and info["ready"] and info["publication"] == "unavailable"
+        status, org = get("/v1/organization")
+        assert status == 200 and org["relationships"] == worker_config["relationships"]
+        assert next(a for a in org["agents"] if a["actor_id"] == "reader")["roles"] == ["auditor"]
+        assert any(s["id"] == start["id"] and s["active"] for s in org["sessions"])
+        for sensitive in ("Reader only", "backend", PUBLISHER, TOKEN):
+            assert sensitive not in str([info, org])
+        outbox.app.guardrail = RuleGuardrail({"rules": [{"where": {"work_id": work}, "effect": "deny"}]})
+        assert get("/v1/status")[1]["active_agents"] == []
+        assert get("/v1/organization")[1]["sessions"] == []
+
+
+def test_worker_mutations_replay_receipts_and_correlate_both_feeds(worker_config):
+    with hub() as (url, received):
+        worker_config["mercure"]["hub"] = url
+        with worker_runtime(worker_config) as (api, _):
+            post = partial(request, api, "POST")
+            create = {"goal": "Review", "request_id": "create"}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = pool.map(partial(post, "/v1/work"), [create, create])
+            assert first[0] == 200 and second == first and first[1]["request_id"] == "create"
+            work = first[1]["work"]["id"]
+            assignment = {"actor_id": "primary", "request_id": "assign"}
+            sent = [("/v1/work", create, first)]
+            for path, payload in (
+                ("assignments", assignment),
+                ("messages", {"destination": {"actor": "reader"}, "body": "Review", "request_id": "enqueue"}),
+                ("sessions", {"request_id": "launch"}),
+            ):
+                body = {**payload, "work_id": work}
+                result = post("/v1/" + path, body)
+                assert result[0] == 200 and result[1]["request_id"] == body["request_id"]
+                sent.append(("/v1/" + path, body, result))
+            session = result[1]["session"]["id"]
+            for suffix, body in (("messages", {"message": {"text": "Check"}, "request_id": "steer"}),
+                                 ("stop", {"request_id": "stop"})):
+                path = f"/v1/sessions/{session}/{suffix}"
+                result = post(path, body)
+                assert result[0] == 200
+                sent.append((path, body, result))
+        with worker_runtime(worker_config) as (api, outbox):
+            post = partial(request, api, "POST")
+            for path, body, original in sent:
+                assert post(path, body) == original and "routing_snapshot" not in str(original)
+            assert post("/v1/work", {**create, "goal": "Changed"})[0] == 409
+            assert post("/v1/work", {**create, "request_id": "assign"})[0] == 409
+            assert post("/v1/assignments", {**assignment, "work_id": work, "metadata": {"changed": True}})[0] == 409
+            outbox.app.guardrail = RuleGuardrail({"rules": [{"actors": ["controller"], "actions": ["create_work"], "effect": "deny"}]})
+            assert post("/v1/work", create)[0] == 403
+            assert_command_events(request(api, "GET", "/v1/events")[1]["events"])
+            outbox.flush()
+    assert_command_events([assert_private_update(m, TOPIC, PUBLISHER) for m in received])
+
+
+def test_worker_termination_preserves_final_positions_and_receipt_despite_outage(worker_config):
+    with hub(503) as (url, _):
+        worker_config["mercure"]["hub"] = url
+        with worker_runtime(worker_config) as (api, outbox):
+            get, post = partial(request, api, "GET"), partial(request, api, "POST")
+            work = post("/v1/work", {"goal": "Still open"})[1]["work"]["id"]
+            evidence = outbox.app.call("record_result", {"work_id": work, "result": "Progress"})["evidence"]["id"]
+            assert post("/v1/sessions", {"work_id": work, "idempotency_key": "live"})[0] == 200
+            with pytest.raises(OSError):
+                outbox.flush()
+            assert get("/v1/termination")[0] == 404
+            stop = {"request_id": "finish", "deadline": (datetime.now(UTC) + timedelta(seconds=30)).isoformat()}
+            accepted = post("/v1/termination", stop)
+            assert accepted[0] == 202 and post("/v1/termination", stop) == accepted
+            assert post("/v1/termination", {**stop, "reason": "Changed"})[0] == 409
+            assert post("/v1/work", {"goal": "Too late"})[0] == 503
+            wait_for(lambda: get("/v1/termination")[1].get("state") == "terminated", message="Worker did not drain")
+            receipt = get("/v1/termination")[1]
+            assert receipt["outcome"] == "confirmed" and receipt["request_id"] == "finish"
+            assert receipt["outstanding_work"] == [work] and evidence in receipt["evidence"]
+            assert receipt["publication_pending"] and receipt["telemetry_complete"]
+            assert "interrupted_operations" in receipt and "unresolved_operations" in receipt
+            assert_sealed_worker(get, receipt)
+            outbox.app.guardrail = RuleGuardrail({"rules": [{"where": {"work_id": work}, "effect": "deny"}]})
+            assert get("/v1/termination")[0] == 403
+        with worker_runtime(worker_config) as (api, _):
+            assert request(api, "POST", "/v1/termination", stop) == accepted
+            assert request(api, "POST", "/v1/work", {"goal": "Resurrect"})[0] == 503
+            assert_sealed_worker(partial(request, api, "GET"), receipt)
+
+
+def test_worker_restart_after_interrupted_drain_never_claims_clean_shutdown(worker_config):
+    with worker_runtime(worker_config) as (_, outbox):
+        # Last durable record when a worker disappears after acceptance and before the receipt.
+        with outbox.app.store.transaction() as tx:
+            tx.put("orchestration", "termination", {"orchestration_id": "review", "request_id": "end",
+                                                    "state": "draining", "deadline": "2026-12-24T12:00:00Z"})
+    with worker_runtime(worker_config) as (api, _):
+        assert request(api, "POST", "/v1/work", {"goal": "Unsafe restart"})[0] == 503
+        status, receipt = request(api, "GET", "/v1/termination")
+        assert status == 200 and receipt["state"] == "interrupted" and receipt["outcome"] == "unconfirmed"
+
+
+def test_replacement_cannot_overlap_owner_and_expired_stop_keeps_worker_running(worker_config):
+    with worker_runtime(worker_config) as (api, _):
+        with pytest.raises(OrchestrationError), worker_runtime({**worker_config, "http": {"port": 9091}}):
+            pytest.fail("Two workers could write to the same session")
+        stale = {"deadline": "2000-01-01T00:00:00Z", "request_id": "expired"}
+        assert request(api, "POST", "/v1/termination", stale)[0] == 400
+        assert request(api, "GET", "/v1/status")[1]["ready"]

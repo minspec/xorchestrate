@@ -355,6 +355,7 @@ class SQLiteStore:
             raise OrchestrationError("Data migrations must be a migration registry.")
         self._migrations = REGISTRY if migrations is None else migrations
         self._read_only = read_only
+        self._worker_lock = None
         path = options["path"]
         uri = False
         if read_only:
@@ -392,6 +393,21 @@ class SQLiteStore:
         except BaseException:
             self._connection.close()
             raise
+
+    def claim_worker(self):
+        """A process lock lives until the worker closes its store or exits."""
+        import fcntl
+
+        path = self._connection.execute("PRAGMA database_list").fetchone()[2]
+        if not path:
+            raise OrchestrationError("Worker storage must be persistent.", "invalid_configuration")
+        lock = open(path + ".worker.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            raise Conflict("Another worker owns this store.") from None
+        self._worker_lock = lock
 
     def _open(self, migrate: bool) -> None:
         # Refuse a file this release cannot use before changing anything in it.
@@ -627,4 +643,6 @@ class SQLiteStore:
                 raise RuntimeError("Cannot close a state store inside its transaction.")
             if not self._closed:
                 self._connection.close()
+                if self._worker_lock is not None:
+                    self._worker_lock.close()
                 self._closed = True
